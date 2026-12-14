@@ -23,6 +23,7 @@ from notion_zotero.analysis.summarizer import (
     build_summary_tables,
     build_summary_dataframes,
     is_accepted,
+    is_accepted_for_task,
 )
 from notion_zotero.analysis.cleaner import clean_table
 from notion_zotero.schemas.domain_packs.education_learning_analytics import (
@@ -81,6 +82,7 @@ def run_analysis(
     typo_fixes: dict[str, str] | None = None,
     value_map: dict[str, str] | None = None,
     search_strategy_columns: list[str] | None = None,
+    accepted_only: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, dict]]:
     """Full analysis pipeline: load → summarise → clean.
 
@@ -90,6 +92,8 @@ def run_analysis(
         typo_fixes:               Regex fix dict forwarded to :func:`clean_table`.
         value_map:                Value-map dict forwarded to :func:`clean_table`.
         search_strategy_columns:  Column names for search-string normalisation.
+        accepted_only:            Keep only pages whose Notion Status is "Accepted for ..."
+                                  (d-058); pass ``False`` to load every page.
 
     Returns:
         ``(raw_dfs, clean_dfs, norm_log)`` — all values are dicts keyed by
@@ -97,6 +101,8 @@ def run_analysis(
         instances; *norm_log* maps to per-table log dicts.
     """
     bundles = load_canonical_records(canonical_dir)
+    if accepted_only:
+        bundles = [b for b in bundles if is_accepted_for_task(b)]
     raw_dfs = build_summary_dataframes(bundles, task_label_fn)
     clean_dfs: dict[str, Any] = {}
     norm_log: dict[str, dict] = {}

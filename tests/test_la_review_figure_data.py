@@ -28,7 +28,7 @@ LA_REVIEW_OUTPUT = REPO_ROOT / "data" / "analysis_outputs" / "la_review"
 # ---------------------------------------------------------------------------
 
 
-def test_table2_golden_fixture():
+def test_table2_golden_fixture(tmp_path):
     """Table 2 output must match la_data_source_counts.csv golden fixture;
     unmatched tokens must appear in the audit report.
 
@@ -50,11 +50,11 @@ def test_table2_golden_fixture():
         pytest.skip("generate_table2 not yet implemented (T4.1 pending)")
 
     canonical_dir = REPO_ROOT / "data" / "pulled" / "notion" / "learning_analytics_review"
-    current_df = generate_table2(canonical_dir)
+    current_df = generate_table2(canonical_dir, tmp_path / "tables", tmp_path / "audits")
     fixture_df = pd.read_csv(fixture_path)
 
     assert set(current_df.columns) == set(fixture_df.columns), (
-        f"Column mismatch between current output and fixture"
+        "Column mismatch between current output and fixture"
     )
 
     # Check that counts match the fixture (no explicit tolerance — deterministic)
@@ -69,7 +69,7 @@ def test_table2_golden_fixture():
             )
 
     # The audit report must also exist
-    audit_path = LA_REVIEW_OUTPUT / "audits" / "table2_unmatched_audit.md"
+    audit_path = tmp_path / "audits" / "table2_unmatched_audit.md"
     assert audit_path.exists(), (
         f"table2_unmatched_audit.md not found at {audit_path}; "
         "generate_table2() must write this file"
@@ -157,7 +157,7 @@ def test_table5_maturity_levels():
     df = pd.read_excel(table5_path)
 
     # 5 maturity levels per the R-008 spec
-    required_maturity_levels = {
+    _required_maturity_levels = {
         "public benchmark only",
         "backtested",
         "tested with new students",
@@ -334,9 +334,9 @@ def test_golden_fixture_deterministic_regeneration():
 
     missing = []
     if not fixture_table3.exists():
-        missing.append(f"la_table_3_counts.csv (create via T3.5)")
+        missing.append("la_table_3_counts.csv (create via T3.5)")
     if not fixture_table2.exists():
-        missing.append(f"la_data_source_counts.csv (create via T4.2)")
+        missing.append("la_data_source_counts.csv (create via T4.2)")
 
     assert not missing, (
         "Golden fixture files missing:\n"
@@ -576,3 +576,111 @@ def test_story_map_coverage():
             f"{rq} section has no figure reference in la_review_story_map.md; "
             "each RQ must map to at least one figure"
         )
+
+
+# ---------------------------------------------------------------------------
+# test-R-027-003 — d-058 status filter on the page-counting figure-data builders
+# ---------------------------------------------------------------------------
+
+_STATUS_PAGES = {
+    "page-a": "Accepted For Performance Prediction Task",
+    "page-b": "Accepted for Descriptive Modelling",
+    "page-c": "Rejected after Full Paper",
+    "page-d": None,
+}
+
+
+def _write_status_corpus(directory):
+    """Four PRED-table bundles that differ only in their Notion Status."""
+    import json
+
+    for page_id, status in _STATUS_PAGES.items():
+        bundle = {
+            "provenance": {"source_id": page_id},
+            "references": [
+                {
+                    "id": page_id,
+                    "title": f"Title {page_id}",
+                    "year": 2022,
+                    "sync_metadata": {"notion_properties": {"Status": status} if status else {}},
+                }
+            ],
+            "workflow_states": [{"state": status}] if status else [],
+            "tasks": [{"id": "performance_prediction", "name": "performance_prediction"}],
+            "task_extractions": [
+                {
+                    "id": f"ex-{page_id}",
+                    "template_id": "prediction_modeling",
+                    "extracted": [
+                        {"Data sources": "LMS logs", "Features": "Prior GPA", "Models": "Random Forest"}
+                    ],
+                }
+            ],
+        }
+        (directory / f"{page_id}.canonical.json").write_text(json.dumps(bundle), encoding="utf-8")
+    return directory
+
+
+def test_status_filter_figure_data_builders_drop_rejected_and_unstatused_pages(tmp_path):
+    pytest.importorskip("pandas")
+    from notion_zotero.analysis import la_review_figure_data as fd
+
+    canon = _write_status_corpus(tmp_path)
+
+    usage = fd.build_representation_usage_over_time(canon, tmp_path / "fd")
+    assert usage["Prior academic performance"].sum() == 2
+
+    by_task = fd.build_representation_by_task_over_time(canon, tmp_path / "fd")
+    assert by_task["n_papers"].sum() == 2
+
+    heatmap = fd.build_data_source_task_heatmap(canon, tmp_path / "fd")
+    assert heatmap["PRED"].sum() == 2
+
+    families = fd.build_model_family_by_task_year(canon, tmp_path / "fd")
+    assert families["paper_count"].sum() == 2
+
+
+def test_status_filter_heatmap_never_writes_table2_to_default_outputs(tmp_path, monkeypatch):
+    """The heatmap builder must hand generate_table2 its own folders (d-061).
+
+    The spy never lets a default-folder call run: it redirects every call into tmp_path
+    and records what the builder asked for, so a red run leaves the repo outputs alone.
+    """
+    pytest.importorskip("pandas")
+    from notion_zotero.analysis import la_review_figure_data as fd
+
+    real = fd.generate_table2
+    calls = []
+
+    def spy(canonical_dir, output_dir=None, audit_dir=None):
+        calls.append((output_dir, audit_dir))
+        safe = tmp_path / "spy"
+        return real(
+            canonical_dir,
+            output_dir if output_dir is not None else safe / "tables",
+            audit_dir if audit_dir is not None else safe / "audits",
+        )
+
+    monkeypatch.setattr(fd, "generate_table2", spy)
+    canon = _write_status_corpus(tmp_path)
+    fd.build_data_source_task_heatmap(canon, tmp_path / "fd")
+
+    assert len(calls) == 1
+    for folder in calls[0]:
+        assert folder is not None, "generate_table2 was left on its default output folder"
+        resolved = Path(folder).resolve()
+        assert not resolved.is_relative_to(REPO_ROOT / "data" / "analysis_outputs")
+        assert resolved.is_relative_to(tmp_path.resolve())
+
+
+def test_status_filter_leaves_prisma_flow_counting_every_page(tmp_path):
+    """PRISMA counts exclusions, so it is exempt (passes before and after the filter)."""
+    pytest.importorskip("pandas")
+    from notion_zotero.analysis import la_review_figure_data as fd
+
+    canon = _write_status_corpus(tmp_path)
+    flow = fd.build_prisma_flow(canon, tmp_path / "fd").set_index("Stage")["Count"]
+
+    assert flow["Records identified"] == 4
+    assert flow["Excluded after full-text"] == 1  # (c) is counted as excluded
+    assert flow["Studies included"] == 2

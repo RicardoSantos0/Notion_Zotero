@@ -35,6 +35,24 @@ def is_accepted(bundle: dict) -> bool:
     return _ACCEPTED_SUBSTRING in str(status).lower()
 
 
+def is_accepted_for_task(bundle: dict) -> bool:
+    """Return True only when the page's current Notion Status is "Accepted for ...".
+
+    Strict counterpart of :func:`is_accepted` (d-058): a page with no Status is
+    excluded, and a Rejected page is excluded. The status is read from
+    ``workflow_states[0].state``, falling back to
+    ``references[0].sync_metadata.notion_properties.Status``.
+    """
+    ws = bundle.get("workflow_states") or []
+    if ws:
+        status = ws[0].get("state") or ""
+    else:
+        refs = bundle.get("references") or [{}]
+        sm = refs[0].get("sync_metadata") or {}
+        status = sm.get("notion_properties", {}).get("Status") or ""
+    return str(status).strip().lower().startswith("accepted for")
+
+
 def load_canonical_records(canonical_dir: str | Path) -> list[dict]:
     """Load every ``*.canonical.json`` bundle from *canonical_dir*.
 
@@ -146,4 +164,5 @@ __all__ = [
     "build_summary_tables",
     "build_summary_dataframes",
     "is_accepted",
+    "is_accepted_for_task",
 ]

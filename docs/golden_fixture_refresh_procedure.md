@@ -43,35 +43,51 @@ changed.  If you do not know why the count changed, investigate first.
 ls -lt data/pulled/notion/learning_analytics_review/ | head -5
 ```
 
-If a fresh pull is needed, run the Notion sync CLI (requires API credentials):
+If a fresh pull is needed, pull into dated folders next to the current ones. Both commands
+only read from Notion and Zotero and need API credentials:
 
 ```
-notion-zotero sync --dry-run   # preview changes first
-notion-zotero sync              # pull latest
+notion-zotero pull-notion --name learning_analytics_review_<date>
+notion-zotero pull-zotero --output data/pulled/zotero_<date>
 ```
+
+Record the record-level diff between each dated folder and the current folder before
+anything is replaced (`notion-zotero diff --baseline data/pulled/notion/learning_analytics_review --updated data/pulled/notion/learning_analytics_review_<date>`
+for Notion; added, removed and changed record counts, kept with the refresh notes).
+Promote by moving: first move the current `learning_analytics_review` and `zotero` folders
+to a baseline location outside `data/`, then move each dated folder to the canonical name.
+Do not use `notion-zotero sync`: it pushes canonical bundles to Notion and Zotero, it does not pull.
 
 ### Step 2 — Run the generator pipeline (NOT chained with pytest)
 
-Run each generator step **separately** (d-013: no chained `&&` with pytest):
+Run each generator step **separately** (d-013: no chained `&&` with pytest). Each
+command below was run in M18:
 
 ```
-# Table 3
-python -m notion_zotero.analysis.pred_horizon_summary --output-dir data/analysis_outputs/la_review/tables
+# Table 3 (writes the CSV that Step 4 copies)
+uv run python -c "from notion_zotero.analysis.predictive_problem_table import generate_table3; generate_table3('data/pulled/notion/learning_analytics_review').to_csv('data/analysis_outputs/la_review/tables/table_3_counts.csv', index=False)"
 
 # Table 2
-python -c "from notion_zotero.analysis.paper_tables import generate_table2; generate_table2('data/pulled/notion/learning_analytics_review')"
+uv run python -c "from notion_zotero.analysis.paper_tables import generate_table2; generate_table2('data/pulled/notion/learning_analytics_review')"
 
 # Figure 2 data
-python -c "from notion_zotero.analysis.visualization import build_figure_data; build_figure_data()"
+uv run python -c "from notion_zotero.analysis.la_review_figure_data import build_representation_usage_over_time; build_representation_usage_over_time('data/pulled/notion/learning_analytics_review')"
 ```
 
 Alternatively, run the corresponding notebook cell in `notebooks/la_review/01_data_audit.ipynb`
-or `02_task_tables_and_table3.ipynb`.
+or `02_task_tables_and_table3.ipynb`. Notebook 02 rewrites `audits/pred_contribution_rows.csv` without the
+taxonomy classification, so run `run_taxonomy_classification_pipeline` afterwards if that file is used
+downstream (for example by `build_table_3_manuscript.py`).
 
 ### Step 3 — Review the diff
 
+`data/` is gitignored, so `git diff` shows nothing for the generated outputs and for
+`la_table_3_counts.csv`. Before Step 2, copy `tests/fixtures/` and `data/analysis_outputs/la_review/`
+to a baseline folder outside the repository and record a `manifest_sha256.csv` (path, bytes, sha256)
+for the copy. Diff each regenerated output against that copy:
+
 ```
-git diff data/analysis_outputs/la_review/
+diff <baseline copy>/tests/fixtures/la_data_source_counts.csv data/analysis_outputs/la_review/tables/data_source_by_task.csv
 ```
 
 Verify that:
@@ -104,6 +120,10 @@ python -m pytest tests/test_predictive_problem_table.py::test_table3_golden_fixt
 All three snapshot tests must pass before committing.
 
 ### Step 6 — Commit with a traceable message
+
+The git owner commits after reviewing the diff from Step 3. `tests/fixtures/la_table_3_counts.csv` is
+gitignored, so a commit does not carry it and its previous version exists only in the baseline copy
+from Step 3; the other two fixtures are tracked.
 
 ```
 git add tests/fixtures/

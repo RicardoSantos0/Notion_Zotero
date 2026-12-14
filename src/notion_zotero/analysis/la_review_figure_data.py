@@ -29,6 +29,7 @@ from notion_zotero.analysis.paper_tables import (
     _bundle_task_label,
     _collect_models,
     _collect_representations,
+    _load_accepted_bundles,
     _load_canonical_bundles,
     _pred_paper_maturity,
     generate_table2,
@@ -147,7 +148,7 @@ def build_representation_usage_over_time(
     """Wide year x representation-category unique-paper counts (Figure 2)."""
     import pandas as pd
 
-    bundles = _load_canonical_bundles(Path(canonical_dir))
+    bundles = _load_accepted_bundles(Path(canonical_dir))
     records = _representation_records(bundles)
     if not records:
         df = pd.DataFrame(columns=["year", *_REPRESENTATION_CATEGORIES])
@@ -180,7 +181,7 @@ def build_representation_by_task_over_time(
     """Long year x task x representation unique-paper counts (Figure 3)."""
     import pandas as pd
 
-    bundles = _load_canonical_bundles(Path(canonical_dir))
+    bundles = _load_accepted_bundles(Path(canonical_dir))
     records = _representation_records(bundles)
     if not records:
         df = pd.DataFrame(columns=["year", "task", "representation", "n_papers"])
@@ -205,10 +206,23 @@ def build_representation_by_task_over_time(
 
 
 def build_data_source_task_heatmap(
-    canonical_dir: "str | Path", out_dir: "str | Path | None" = None
+    canonical_dir: "str | Path",
+    out_dir: "str | Path | None" = None,
+    table_dir: "str | Path | None" = None,
+    audit_dir: "str | Path | None" = None,
 ) -> "Any":
-    """Data-source x task unique-paper matrix (Figure 4), reusing Table 2."""
-    df = generate_table2(canonical_dir)
+    """Data-source x task unique-paper matrix (Figure 4), reusing Table 2.
+
+    Table 2 is also written as a side effect. When *out_dir* is given, its tables and
+    audit go to ``tables`` and ``audits`` beside it (the default la_review layout) unless
+    *table_dir* or *audit_dir* say otherwise, so a named output folder never reaches the
+    repo's default outputs. With no *out_dir* the generate_table2 defaults stand.
+    """
+    if out_dir is not None:
+        sibling = Path(out_dir).parent
+        table_dir = table_dir if table_dir is not None else sibling / "tables"
+        audit_dir = audit_dir if audit_dir is not None else sibling / "audits"
+    df = generate_table2(canonical_dir, table_dir, audit_dir)
     matrix = df.drop(columns=[c for c in ("Total",) if c in df.columns])
     _write_csv(matrix, out_dir, "data_source_task_heatmap.csv")
     return matrix
@@ -284,7 +298,7 @@ def build_model_family_by_task_year(
     """Distinct-paper counts per (year, task, model_family) — Figure 7 (R-010)."""
     import pandas as pd
 
-    bundles = _load_canonical_bundles(Path(canonical_dir))
+    bundles = _load_accepted_bundles(Path(canonical_dir))
     paper_sets: dict[tuple[int, str, str], set[str]] = {}
     for bundle in bundles:
         year = _paper_year(bundle)
@@ -320,7 +334,7 @@ def _unmatched_data_source_count(canonical_dir: Path) -> int:
     from notion_zotero.analysis.table_normalization import extract_canonical_terms
     from notion_zotero.schemas.domain_packs import education_learning_analytics as ela
 
-    bundles = _load_canonical_bundles(canonical_dir)
+    bundles = _load_accepted_bundles(canonical_dir)
     unmatched: set[str] = set()
     for bundle in bundles:
         for row in _bundle_extracted_rows(bundle):
@@ -396,14 +410,19 @@ def build_audit_dashboard(
 
 
 def build_all_figure_data(
-    canonical_dir: "str | Path", out_dir: "str | Path | None" = None
+    canonical_dir: "str | Path",
+    out_dir: "str | Path | None" = None,
+    table_dir: "str | Path | None" = None,
+    audit_dir: "str | Path | None" = None,
 ) -> "dict[str, Any]":
     """Build and write all figure-data CSVs; return them keyed by filename stem."""
     return {
         "prisma_flow": build_prisma_flow(canonical_dir, out_dir),
         "representation_usage_over_time": build_representation_usage_over_time(canonical_dir, out_dir),
         "representation_by_task_over_time": build_representation_by_task_over_time(canonical_dir, out_dir),
-        "data_source_task_heatmap": build_data_source_task_heatmap(canonical_dir, out_dir),
+        "data_source_task_heatmap": build_data_source_task_heatmap(
+            canonical_dir, out_dir, table_dir, audit_dir
+        ),
         "actionability_funnel": build_actionability_funnel(canonical_dir, out_dir),
         "model_family_by_task_year": build_model_family_by_task_year(canonical_dir, out_dir),
     }

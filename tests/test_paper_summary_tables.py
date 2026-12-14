@@ -1,4 +1,19 @@
-from notion_zotero.analysis.paper_tables import build_paper_summary_tables
+import ast
+from pathlib import Path
+
+from notion_zotero.analysis import paper_tables
+from notion_zotero.analysis.paper_tables import _dedupe, build_paper_summary_tables
+from notion_zotero.core.text_utils import clean_whitespace
+
+
+LONG_EVALUATION = (
+    "This evaluation description is intentionally long. "
+    "It must reach the paper-facing table whole, because the manuscript "
+    "reports what the source says and the raw value is not a substitute. "
+    "It includes additional methodological detail, repeated "
+    "dataset descriptions, and explanatory notes that run well past "
+    "the old one hundred and eighty character cell cap."
+)
 
 
 class _FakeFrame:
@@ -280,14 +295,7 @@ def test_paper_summary_tables_accept_dataframe_like_inputs_and_optional_title():
                     "source_page_id": "rec-2",
                     "Data sources": "Unknown platform trace",
                     "Teaching Method": "Experimental Studio",
-                    "Evaluation": (
-                        "This evaluation description is intentionally long. "
-                        "It should be shortened for a paper-facing table while "
-                        "the raw value remains available in the source table. "
-                        "It includes additional methodological detail, repeated "
-                        "dataset descriptions, and explanatory notes that are "
-                        "too verbose for a compact manuscript table."
-                    ),
+                    "Evaluation": LONG_EVALUATION,
                 }
             ]
         ),
@@ -306,7 +314,9 @@ def test_paper_summary_tables_accept_dataframe_like_inputs_and_optional_title():
     assert row["Context"] == ""
     assert "Unknown platform trace" in row["Data sources"]
     assert any(item["action"] == "unmatched_token" for item in audit)
-    assert any(item["action"] == "shortened_cell" for item in audit)
+    assert row["Results"] == clean_whitespace(LONG_EVALUATION)
+    assert not row["Results"].endswith("...")
+    assert not any(item["action"] == "shortened_cell" for item in audit)
 
 
 def test_paper_summary_tables_use_title_fallback_when_reference_metadata_missing():
@@ -381,3 +391,224 @@ def test_write_paper_summary_workbook_creates_task_and_audit_sheets(tmp_path):
     workbook = load_workbook(out, read_only=True)
     assert "PRED" in workbook.sheetnames
     assert "audit" in workbook.sheetnames
+
+
+# --- M18 no-cell-cap contract (R-024; d-052, d-055) -----------------------------------
+
+_OLD_CAP_VALUES = {80, 90, 100, 110, 120, 140, 150, 170, 180, 190, 400, 500, 5120}
+
+
+def _long_text(label: str, sentences: int = 80) -> str:
+    """Return a long plain-prose value, far past every old cap (5120 included)."""
+    return " ".join(
+        f"{label} sentence {n} carries distinct methodological detail for the study."
+        for n in range(sentences)
+    )
+
+
+def test_no_cell_cap_remains_in_paper_tables_module():
+    source = Path(paper_tables.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    names |= {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    names |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+    names |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.keyword) and node.arg}
+    assert not {name for name in names if "max_chars" in name or "MAX_CELL" in name}
+    assert "DEFAULT_NARRATIVE_MAX_CHARS" not in names
+    assert "_shorten" not in names
+
+    literals = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, int)
+    }
+    assert not literals & _OLD_CAP_VALUES
+
+
+def test_long_source_values_survive_verbatim_without_shortened_cell_audit():
+    text = _long_text("Limitation")
+    assert len(text) > 5120
+    tables, audit = build_paper_summary_tables(
+        {
+            "Reading List": [{"page_id": "p1", "title": "T", "authors": "Lee et al.", "year": "2024"}],
+            "PRED": [{"source_page_id": "p1", "Task": "Classification", "Limitations": text}],
+        }
+    )
+
+    assert tables["PRED"][0]["Limitations"] == clean_whitespace(text)
+    assert not any(item["action"] == "shortened_cell" for item in audit)
+
+
+def test_source_equality_round_trip_for_every_long_cell():
+    """Each affected cell equals clean_whitespace('; '.join(_dedupe(values))) exactly."""
+
+    def expected(*values: str) -> str:
+        return clean_whitespace("; ".join(_dedupe(list(values))))
+
+    def two_rows(column: str, label: str, **fixed: str) -> tuple[list[dict], str]:
+        first, second = _long_text(f"{label} A", 12), _long_text(f"{label} B", 12)
+        rows = [
+            {"source_page_id": "p1", **fixed, column: first},
+            {"source_page_id": "p1", **fixed, column: f"  {first}  "},  # duplicate after cleaning
+            {"source_page_id": "p1", **fixed, column: second},
+        ]
+        return rows, expected(first, second)
+
+    reading = [{"page_id": "p1", "title": "T", "authors": "Lee et al.", "year": "2024"}]
+
+    ers_rows, ers_limits = two_rows("Limitations", "ERS limits", Evaluation="solid")
+    ers_rows[0]["Comments"] = _long_text("ERS note", 12)
+    desc_rows, desc_results = two_rows("Performance Metric: Best Model", "DESC results", Task="Clustering")
+    kt_rows, kt_comments = two_rows("Comments", "KT comments", Target="next answer")
+    pred_rows, pred_limits = two_rows("Limitations", "PRED limits", Task="Classification")
+
+    tables, audit = build_paper_summary_tables(
+        {"Reading List": reading, "REC": ers_rows, "DESC": desc_rows, "KT": kt_rows, "PRED": pred_rows}
+    )
+
+    assert tables["ERS"][0]["Limitations"] == ers_limits
+    assert tables["ERS"][0]["Key implementation note"] == expected(_long_text("ERS note", 12))
+    assert tables["DESC"][0]["Results / patterns"] == desc_results
+    assert tables["KT"][0]["New contribution"] == kt_comments
+    assert tables["PRED"][0]["Limitations"] == pred_limits
+    for row in (tables["ERS"][0], tables["DESC"][0], tables["KT"][0], tables["PRED"][0]):
+        for value in row.values():
+            assert not value.endswith("...")
+    assert not any(item["action"] == "shortened_cell" for item in audit)
+
+
+# --- M18 no-item-limit contract (R-026; d-056) -----------------------------------------
+
+
+def test_no_item_limit_remains_in_paper_tables_module():
+    source = Path(paper_tables.__file__).read_text(encoding="utf-8")
+    tree = ast.parse(source)
+
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    names |= {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    names |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.arg)}
+    names |= {node.arg for node in ast.walk(tree) if isinstance(node, ast.keyword) and node.arg}
+    assert not {name for name in names if "DEFAULT_MAX_LIST_ITEMS" in name or "DEFAULT_MAX_RESULT_ITEMS" in name}
+    assert "max_items" not in names
+
+    strings = {
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    }
+    assert not any("more" in text and "{" in text for text in strings)
+    assert "limited_display_items" not in strings
+
+
+def test_lists_longer_than_old_limits_survive_whole_with_all_items():
+    models = [f"Model{letter}" for letter in "ABCDEFGHIJKLM"]  # 13 > old limit 8
+    metrics = [f"Metric{n}: 0.{n}{n} - Model{n}" for n in range(1, 10)]  # 9 > old limit 4
+    tables, audit = build_paper_summary_tables(
+        {
+            "Reading List": [{"page_id": "p1", "title": "T", "authors": "Lee et al.", "year": "2024"}],
+            "PRED": [
+                {
+                    "source_page_id": "p1",
+                    "Task": "Classification",
+                    "Models": "; ".join(models),
+                    "Performance Metric: Best Model": "{" + ", ".join(metrics) + "}",
+                }
+            ],
+        }
+    )
+    row = tables["PRED"][0]
+
+    assert row["Algorithms / models"] == clean_whitespace("; ".join(_dedupe(models)))
+    snippets = [f"Metric{n}=0.{n}{n} (Model{n})" for n in range(1, 10)]
+    assert row["Results"] == clean_whitespace("; ".join(_dedupe(snippets)))
+    assert not any("+" in value and " more" in value for value in row.values())
+    assert not any(item["action"] == "limited_display_items" for item in audit)
+
+
+# ---------------------------------------------------------------------------
+# d-058 status filter (R-027): keep a page only when its Notion Status is
+# "Accepted for ..." for some task; the PRISMA flow is exempt.
+# ---------------------------------------------------------------------------
+
+_STATUS_PAGES = {
+    "page-a": "Accepted For Performance Prediction Task",
+    "page-b": "Accepted for Descriptive Modelling",
+    "page-c": "Rejected after Full Paper",
+    "page-d": None,
+}
+
+
+def _write_status_corpus(directory):
+    """Four PRED-table bundles that differ only in their Notion Status."""
+    import json
+
+    for page_id, status in _STATUS_PAGES.items():
+        notion_properties = {"Status": status} if status else {}
+        bundle = {
+            "provenance": {"source_id": page_id},
+            "references": [
+                {
+                    "id": page_id,
+                    "title": f"Title {page_id}",
+                    "authors": ["Lee et al"],
+                    "year": 2022,
+                    "sync_metadata": {"notion_properties": notion_properties},
+                }
+            ],
+            "workflow_states": [{"state": status}] if status else [],
+            "tasks": [{"id": "performance_prediction", "name": "performance_prediction"}],
+            "reference_tasks": [{"id": f"rt-{page_id}", "reference_id": page_id, "task_id": "performance_prediction"}],
+            "task_extractions": [
+                {
+                    "id": f"ex-{page_id}",
+                    "reference_task_id": f"rt-{page_id}",
+                    "template_id": "prediction_modeling",
+                    "schema_name": "prediction_modeling",
+                    "extracted": [
+                        {
+                            "Task": "Classification",
+                            "Data sources": "LMS logs",
+                            "Features": "Prior GPA",
+                            "Models": "Random Forest",
+                        }
+                    ],
+                }
+            ],
+        }
+        (directory / f"{page_id}.canonical.json").write_text(json.dumps(bundle), encoding="utf-8")
+    return directory
+
+
+def test_status_filter_workbook_keeps_accepted_pages_only(tmp_path):
+    import pandas as pd
+
+    from notion_zotero.analysis import run_analysis, task_label_fn, write_paper_summary_workbook
+
+    canon = _write_status_corpus(tmp_path)
+    _raw, clean, _log = run_analysis(canon, task_label_fn=task_label_fn)
+    out = write_paper_summary_workbook(clean, tmp_path / "out" / "summary.xlsx")
+
+    pred = pd.read_excel(out, sheet_name="PRED")
+    assert sorted(pred["Paper title"]) == ["Title page-a", "Title page-b"]
+
+
+def test_status_filter_table2_counts_accepted_pages_only(tmp_path):
+    from notion_zotero.analysis.paper_tables import generate_table2
+
+    canon = _write_status_corpus(tmp_path)
+    table2 = generate_table2(canon, tmp_path / "tables", tmp_path / "audits")
+
+    assert table2["PRED"].sum() == 2  # (a) and (b); (c) Rejected and (d) no Status drop out
+
+
+def test_status_filter_tables_4_and_5_drop_rejected_and_unstatused_pages(tmp_path):
+    from notion_zotero.analysis.paper_tables import generate_table4, generate_table5
+
+    canon = _write_status_corpus(tmp_path)
+    table4 = generate_table4(canon, tmp_path / "tables")
+    table5 = generate_table5(canon, tmp_path / "tables")
+
+    pred_row = table4[table4["Task"] == "PRED"].iloc[0]
+    assert "(2)" in pred_row["Data sources"] and "(4)" not in pred_row["Data sources"]
+    assert table5.loc[table5["Task"] == "PRED", "Unique papers"].sum() == 2

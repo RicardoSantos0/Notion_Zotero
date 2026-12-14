@@ -2,7 +2,7 @@
 
 The notebook summary tables are extraction/audit artifacts: they can contain
 multiple rows per paper and long note-like cells. This module converts them
-into compact task tables for manuscript/supplement use:
+into task tables for manuscript/supplement use:
 
     one output row = one distinct paper contribution within one task
 
@@ -21,14 +21,10 @@ from notion_zotero.analysis.table_normalization import (
     extract_canonical_terms,
     normalize_token_key,
 )
+from notion_zotero.analysis.summarizer import is_accepted_for_task
 from notion_zotero.core.text_utils import clean_whitespace, remove_ellipsis_fragments
 from notion_zotero.schemas.domain_packs import education_learning_analytics as ela
 
-
-DEFAULT_MAX_CELL_CHARS = 180
-DEFAULT_NARRATIVE_MAX_CHARS = 5120
-DEFAULT_MAX_LIST_ITEMS = 8
-DEFAULT_MAX_RESULT_ITEMS = 4
 
 _CONTRIBUTION_SIGNATURE_FIELDS: dict[str, tuple[str, ...]] = {
     "ERS": (
@@ -138,37 +134,9 @@ def _dedupe(values: Sequence[str]) -> list[str]:
     return out
 
 
-def _shorten(text: str, max_chars: int = DEFAULT_MAX_CELL_CHARS) -> tuple[str, bool]:
-    text = clean_whitespace(text)
-    if len(text) <= max_chars:
-        return text, False
-
-    cut = text[: max_chars + 1]
-    boundary = max(cut.rfind("; "), cut.rfind(". "), cut.rfind(", "), cut.rfind(" "))
-    if boundary < max(60, int(max_chars * 0.55)):
-        boundary = max_chars
-    shortened = text[:boundary].rstrip(" ;,.") + "..."
-    return shortened, True
-
-
-def _join_and_shorten(
-    values: Sequence[str],
-    max_chars: int,
-) -> tuple[str, bool, int]:
+def _join_values(values: Sequence[str]) -> tuple[str, int]:
     unique = _dedupe(values)
-    joined = "; ".join(unique)
-    display, shortened = _shorten(joined, max_chars=max_chars)
-    return display, shortened, len(unique)
-
-
-def _limit_display_values(
-    values: Sequence[str],
-    max_items: int = DEFAULT_MAX_LIST_ITEMS,
-) -> tuple[list[str], int]:
-    unique = _dedupe(values)
-    if len(unique) <= max_items:
-        return unique, 0
-    return unique[:max_items], len(unique) - max_items
+    return clean_whitespace("; ".join(unique)), len(unique)
 
 
 def _collect_alias_values(
@@ -253,38 +221,8 @@ def _collect_alias_values_from_all_candidates(
     return values
 
 
-def _format_limited_values(
-    values: Sequence[str],
-    audit_rows: list[dict[str, Any]],
-    task: str,
-    paper_id: str,
-    output_column: str,
-    max_items: int = DEFAULT_MAX_LIST_ITEMS,
-    max_chars: int = DEFAULT_MAX_CELL_CHARS,
-) -> str:
-    display_values, remaining = _limit_display_values(values, max_items=max_items)
-    if remaining:
-        display_values = [*display_values, f"+{remaining} more"]
-        audit_rows.append(
-            {
-                "task": task,
-                "paper_id": paper_id,
-                "column": output_column,
-                "action": "limited_display_items",
-                "detail": str(remaining),
-            }
-        )
-    display, shortened, _count = _join_and_shorten(display_values, max_chars=max_chars)
-    if shortened:
-        audit_rows.append(
-            {
-                "task": task,
-                "paper_id": paper_id,
-                "column": output_column,
-                "action": "shortened_cell",
-                "detail": str(len("; ".join(_dedupe(display_values)))),
-            }
-        )
+def _format_values(values: Sequence[str]) -> str:
+    display, _count = _join_values(values)
     return display
 
 
@@ -305,15 +243,7 @@ def _format_algorithms(
         "Algorithms / models",
         keep_unmatched=True,
     )
-    return _format_limited_values(
-        values,
-        audit_rows,
-        task,
-        paper_id,
-        "Algorithms / models",
-        max_items=8,
-        max_chars=150,
-    )
+    return _format_values(values)
 
 
 def _format_recommender_algorithms(
@@ -352,15 +282,7 @@ def _format_recommender_algorithms(
             paper_id,
             candidates=("Recommender System Type", "Models", "Algorithm", "Algorithms"),
         )
-    return _format_limited_values(
-        values,
-        audit_rows,
-        task,
-        paper_id,
-        "Algorithms / models",
-        max_items=8,
-        max_chars=170,
-    )
+    return _format_values(values)
 
 
 def _format_features(
@@ -380,16 +302,8 @@ def _format_features(
         keep_unmatched=False,
     )
     if categories:
-        return _format_limited_values(
-            categories,
-            audit_rows,
-            task,
-            paper_id,
-            "Features",
-            max_items=7,
-            max_chars=170,
-        )
-    return _merge_raw_fields(rows, ["Features"], audit_rows, task, paper_id, "Features", 170)
+        return _format_values(categories)
+    return _merge_raw_fields(rows, ["Features"], audit_rows, task, paper_id, "Features")
 
 
 def _canonical_metric_label(label: str) -> str:
@@ -428,31 +342,11 @@ def _format_results(
         task,
         paper_id,
         "Results",
-        max_chars=DEFAULT_NARRATIVE_MAX_CHARS,
     )
     snippets = _extract_metric_snippets(raw_text)
     if snippets:
-        return _format_limited_values(
-            snippets,
-            audit_rows,
-            task,
-            paper_id,
-            "Results",
-            max_items=DEFAULT_MAX_RESULT_ITEMS,
-            max_chars=DEFAULT_NARRATIVE_MAX_CHARS,
-        )
-    display, shortened = _shorten(raw_text, max_chars=DEFAULT_MAX_CELL_CHARS)
-    if shortened:
-        audit_rows.append(
-            {
-                "task": task,
-                "paper_id": paper_id,
-                "column": "Results",
-                "action": "shortened_cell",
-                "detail": str(len(raw_text)),
-            }
-        )
-    return display
+        return _format_values(snippets)
+    return raw_text
 
 
 def _normalize_values(
@@ -463,7 +357,6 @@ def _normalize_values(
     task: str,
     paper_id: str,
     output_column: str,
-    max_chars: int = DEFAULT_MAX_CELL_CHARS,
     missing_values: set[str] | None = None,
 ) -> str:
     column = _detect_row_column(rows, candidates)
@@ -497,7 +390,7 @@ def _normalize_values(
         else:
             values.append(_display_value(raw_value))
 
-    display, shortened, value_count = _join_and_shorten(values, max_chars=max_chars)
+    display, value_count = _join_values(values)
     if value_count > 1:
         audit_rows.append(
             {
@@ -506,16 +399,6 @@ def _normalize_values(
                 "column": output_column,
                 "action": "merged_values",
                 "detail": str(value_count),
-            }
-        )
-    if shortened:
-        audit_rows.append(
-            {
-                "task": task,
-                "paper_id": paper_id,
-                "column": output_column,
-                "action": "shortened_cell",
-                "detail": str(len("; ".join(_dedupe(values)))),
             }
         )
     return display
@@ -528,7 +411,6 @@ def _merge_raw_fields(
     task: str,
     paper_id: str,
     output_column: str,
-    max_chars: int = DEFAULT_NARRATIVE_MAX_CHARS,
 ) -> str:
     values: list[str] = []
     for candidate in candidates:
@@ -540,7 +422,7 @@ def _merge_raw_fields(
             if not _is_missing(value):
                 values.append(_display_value(value))
 
-    display, shortened, value_count = _join_and_shorten(values, max_chars=max_chars)
+    display, value_count = _join_values(values)
     if value_count > 1:
         audit_rows.append(
             {
@@ -551,26 +433,12 @@ def _merge_raw_fields(
                 "detail": str(value_count),
             }
         )
-    if shortened:
-        audit_rows.append(
-            {
-                "task": task,
-                "paper_id": paper_id,
-                "column": output_column,
-                "action": "shortened_cell",
-                "detail": str(len("; ".join(_dedupe(values)))),
-            }
-        )
     return display
 
 
-def _combine_parts(
-    parts: Sequence[str],
-    max_chars: int,
-) -> str:
+def _combine_parts(parts: Sequence[str]) -> str:
     values = [part for part in (_display_value(part) for part in parts) if part]
-    display, _ = _shorten(" - ".join(_dedupe(values)), max_chars=max_chars)
-    return display
+    return clean_whitespace(" - ".join(_dedupe(values)))
 
 
 def _canonicalize_free_text(
@@ -693,7 +561,6 @@ def _sample_setting(
         task,
         paper_id,
         "Sample / setting",
-        max_chars=90,
     )
     courses = _merge_raw_fields(
         rows,
@@ -702,9 +569,8 @@ def _sample_setting(
         task,
         paper_id,
         "Sample / setting",
-        max_chars=90,
     )
-    return _combine_parts([students, courses], max_chars=150)
+    return _combine_parts([students, courses])
 
 
 def _base_output_row(
@@ -735,7 +601,6 @@ def _base_output_row(
                 task,
                 paper_id,
                 "Context",
-                max_chars=80,
             ),
             "Teaching modality": _normalize_values(
                 rows,
@@ -745,7 +610,6 @@ def _base_output_row(
                 task,
                 paper_id,
                 "Teaching modality",
-                max_chars=90,
             ),
             "Data sources": _normalize_values(
                 rows,
@@ -755,7 +619,6 @@ def _base_output_row(
                 task,
                 paper_id,
                 "Data sources",
-                max_chars=150,
                 missing_values=ela.DATA_SOURCE_MISSING_VALUES,
             ),
             "Sample / setting": _sample_setting(rows, audit_rows, task, paper_id),
@@ -776,7 +639,7 @@ def _build_ers_row(
     out.update(
         {
             "Recommendation target": _merge_raw_fields(
-                rows, ["Target of Recommendation"], audit_rows, task, paper_id, "Recommendation target", 120
+                rows, ["Target of Recommendation"], audit_rows, task, paper_id, "Recommendation target"
             ),
             "Recommender type": _normalize_values(
                 rows,
@@ -786,15 +649,14 @@ def _build_ers_row(
                 task,
                 paper_id,
                 "Recommender type",
-                max_chars=110,
             ),
             "Recommendation output": _merge_raw_fields(
-                rows, ["Recommendation types"], audit_rows, task, paper_id, "Recommendation output", 140
+                rows, ["Recommendation types"], audit_rows, task, paper_id, "Recommendation output"
             ),
             "Algorithms / models": _format_recommender_algorithms(rows, audit_rows, task, paper_id),
             "Results": _format_results(rows, audit_rows, task, paper_id, ("Evaluation",)),
             "Limitations": _merge_raw_fields(
-                rows, ["Limitations"], audit_rows, task, paper_id, "Limitations", DEFAULT_NARRATIVE_MAX_CHARS
+                rows, ["Limitations"], audit_rows, task, paper_id, "Limitations"
             ),
             "Key implementation note": _merge_raw_fields(
                 rows,
@@ -803,7 +665,6 @@ def _build_ers_row(
                 task,
                 paper_id,
                 "Key implementation note",
-                500,
             ),
         }
     )
@@ -833,7 +694,6 @@ def _build_desc_row(
                 task,
                 paper_id,
                 "Analytic task",
-                max_chars=100,
             ),
             "Algorithms / models": _format_algorithms(rows, audit_rows, task, paper_id),
             "Results / patterns": _merge_raw_fields(
@@ -843,7 +703,6 @@ def _build_desc_row(
                 task,
                 paper_id,
                 "Results / patterns",
-                400,
             ),
             "Theoretical grounding": _normalize_values(
                 rows,
@@ -853,13 +712,12 @@ def _build_desc_row(
                 task,
                 paper_id,
                 "Theoretical grounding",
-                max_chars=120,
             ),
             "Main result / implication": _merge_raw_fields(
-                rows, ["Implications", "Comments"], audit_rows, task, paper_id, "Main result / implication", DEFAULT_NARRATIVE_MAX_CHARS
+                rows, ["Implications", "Comments"], audit_rows, task, paper_id, "Main result / implication"
             ),
             "Limitations": _merge_raw_fields(
-                rows, ["Limitations"], audit_rows, task, paper_id, "Limitations", DEFAULT_NARRATIVE_MAX_CHARS
+                rows, ["Limitations"], audit_rows, task, paper_id, "Limitations"
             ),
         }
     )
@@ -880,7 +738,6 @@ def _prediction_task_type(
         task,
         paper_id,
         "Prediction task type",
-        max_chars=80,
     )
 
 
@@ -897,9 +754,8 @@ def _prediction_target_timing(
         task,
         paper_id,
         "Prediction target / timing",
-        110,
     )
-    target = _merge_raw_fields(rows, ["Target"], audit_rows, task, paper_id, "Prediction target / timing", 100)
+    target = _merge_raw_fields(rows, ["Target"], audit_rows, task, paper_id, "Prediction target / timing")
     timing = _merge_raw_fields(
         rows,
         ["Moment of Prediction"],
@@ -907,13 +763,12 @@ def _prediction_target_timing(
         task,
         paper_id,
         "Prediction target / timing",
-        120,
     )
     target_label = _canonicalize_free_text(
-        _combine_parts([performance_definition, target], max_chars=150),
+        _combine_parts([performance_definition, target]),
         ela.PREDICTION_TARGET_ALIAS_PATTERNS,
     )
-    return _combine_parts([target_label, timing], max_chars=190)
+    return _combine_parts([target_label, timing])
 
 
 def _build_pred_row(
@@ -939,11 +794,10 @@ def _build_pred_row(
                 task,
                 paper_id,
                 "Assessment strategy",
-                max_chars=100,
             ),
             "Results": _format_results(rows, audit_rows, task, paper_id),
             "Limitations": _merge_raw_fields(
-                rows, ["Limitations"], audit_rows, task, paper_id, "Limitations", DEFAULT_NARRATIVE_MAX_CHARS
+                rows, ["Limitations"], audit_rows, task, paper_id, "Limitations"
             ),
         }
     )
@@ -971,11 +825,9 @@ def _build_kt_row(
                             task,
                             paper_id,
                             "KT target",
-                            110,
                         ),
-                        _merge_raw_fields(rows, ["Target"], audit_rows, task, paper_id, "KT target", 100),
+                        _merge_raw_fields(rows, ["Target"], audit_rows, task, paper_id, "KT target"),
                     ],
-                    max_chars=170,
                 ),
                 ela.KT_TARGET_ALIAS_PATTERNS,
             ),
@@ -988,7 +840,6 @@ def _build_kt_row(
                 task,
                 paper_id,
                 "Assessment strategy",
-                max_chars=100,
             ),
             "Results": _format_results(rows, audit_rows, task, paper_id),
             "Prior-model limitations": _merge_raw_fields(
@@ -998,7 +849,6 @@ def _build_kt_row(
                 task,
                 paper_id,
                 "Prior-model limitations",
-                500,
             ),
             "New contribution": _merge_raw_fields(
                 rows,
@@ -1007,10 +857,9 @@ def _build_kt_row(
                 task,
                 paper_id,
                 "New contribution",
-                500,
             ),
             "Study limitations": _merge_raw_fields(
-                rows, ["Limitations"], audit_rows, task, paper_id, "Study limitations", DEFAULT_NARRATIVE_MAX_CHARS
+                rows, ["Limitations"], audit_rows, task, paper_id, "Study limitations"
             ),
         }
     )
@@ -1047,7 +896,7 @@ def build_paper_summary_tables(
         row dictionaries. Repeated papers are only merged when their
         task-specific contribution signature matches. ``audit_rows`` records
         duplicate-row merges, distinct same-paper contributions, unmatched
-        controlled-vocabulary values, and shortened cells.
+        controlled-vocabulary values.
     """
     task_tables = task_tables or ela.PAPER_TASK_TABLES
     reading_records = _table_to_records(dfs.get(reading_list_key))
@@ -1206,6 +1055,15 @@ def _load_canonical_bundles(canonical_dir: "Path") -> "list[dict]":
     return bundles
 
 
+def _load_accepted_bundles(canonical_dir: "Path") -> "list[dict]":
+    """Load the bundles whose Notion Status is "Accepted for ..." (d-058).
+
+    Every table and figure-data source counts these pages only. The PRISMA flow
+    keeps :func:`_load_canonical_bundles` because it counts the exclusions.
+    """
+    return [b for b in _load_canonical_bundles(canonical_dir) if is_accepted_for_task(b)]
+
+
 def _bundle_task_label(bundle: dict) -> "str | None":
     """Return the display-label (PRED/DESC/KT/ERS) for the bundle's primary task."""
     tasks = bundle.get("tasks") or []
@@ -1303,7 +1161,7 @@ def generate_table2(
     output_dir = Path(output_dir)
     audit_dir = Path(audit_dir)
 
-    bundles = _load_canonical_bundles(canonical_dir)
+    bundles = _load_accepted_bundles(canonical_dir)
 
     # -----------------------------------------------------------------------
     # Build long table: one record per (paper_id, task_label, category)
@@ -1657,7 +1515,7 @@ def generate_table4(
         output_dir = _repo_root / "data" / "analysis_outputs" / "la_review" / "tables"
     output_dir = Path(output_dir)
 
-    grouped = _group_bundles_by_task(_load_canonical_bundles(canonical_dir))
+    grouped = _group_bundles_by_task(_load_accepted_bundles(canonical_dir))
 
     out_rows: list[dict] = []
     for task in _TABLE2_TASK_ORDER:
@@ -1794,7 +1652,7 @@ def generate_table5(
         output_dir = _repo_root / "data" / "analysis_outputs" / "la_review" / "tables"
     output_dir = Path(output_dir)
 
-    grouped = _group_bundles_by_task(_load_canonical_bundles(canonical_dir))
+    grouped = _group_bundles_by_task(_load_accepted_bundles(canonical_dir))
     pred_maturity = _pred_paper_maturity(canonical_dir)
 
     counts: dict[tuple[str, str], set[str]] = {}
